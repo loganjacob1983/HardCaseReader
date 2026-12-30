@@ -5,6 +5,10 @@ import {
   ChevronLeft,
   ChevronRight,
   EyeOff,
+  Eraser,
+  Undo2,
+  Redo2,
+  X,
   FileUp,
   Highlighter,
   ListMusic,
@@ -12,6 +16,7 @@ import {
   Minimize2,
   PenLine,
   Trash2,
+  Type,
 } from 'lucide-react'
 import './App.css'
 
@@ -27,7 +32,7 @@ type ReaderDocument = {
   pages: number | null
 }
 
-type AnnotationTool = 'none' | 'pen' | 'highlighter'
+type AnnotationTool = 'none' | 'text' | 'eraser' | 'pen' | 'highlighter'
 
 type AnnotationPoint = {
   x: number
@@ -35,14 +40,80 @@ type AnnotationPoint = {
 }
 
 type AnnotationStroke = {
-  tool: Exclude<AnnotationTool, 'none'>
+  page: number
+  tool: Exclude<AnnotationTool, 'none' | 'text'>
   color: string
   width: number
   points: AnnotationPoint[]
 }
 
+type TextPosition = AnnotationPoint & {
+  page: number
+  documentId: string
+  pageWidth: number
+  pageHeight: number
+}
+
+type Annotation = AnnotationStroke | (TextPosition & {
+  tool: 'text'
+  value: string
+  font: string
+  size: number
+  color: string
+})
+
+type History = { strokes: Annotation[]; cursor: number }
+
+function renderInk(key: string, strokes: Annotation[]) {
+  const ink: React.ReactNode[] = []
+  strokes.forEach((stroke, index) => {
+    if (stroke.tool === 'text') {
+      // Convert CSS pixels to page coordinates on each axis to preserve letter shapes.
+      const { x, y, pageWidth, pageHeight, size, font, color, value } = stroke
+      ink.push(
+        <foreignObject key={index} width={(1 - x) * pageWidth} height={(1 - y) * pageHeight}
+          transform={`translate(${x} ${y}) scale(${1 / pageWidth} ${1 / pageHeight})`}>
+          <div className="annotation-text" style={{ fontFamily: font, fontSize: size, color }}>
+            {value}
+          </div>
+        </foreignObject>,
+      )
+      return
+    }
+    const id = `erase-${key}-${index}`
+    const line = (
+      <polyline
+        key={index}
+        points={stroke.points.map(({ x, y }) => `${x},${y}`).join(' ')}
+        fill="none"
+        stroke={stroke.color}
+        strokeLinecap="round"
+        strokeLinejoin="round"
+        strokeOpacity={stroke.tool === 'highlighter' ? 0.4 : 1}
+        strokeWidth={stroke.width}
+      />
+    )
+    if (stroke.tool !== 'eraser') {
+      ink.push(line)
+      return
+    }
+    // Mask only earlier marks so new ink can cross erased areas.
+    const previous = ink.splice(0)
+    ink.push(
+      <g key={id}>
+        <mask id={id} maskUnits="userSpaceOnUse" x="0" y="0" width="1" height="1">
+          <rect width="1" height="1" fill="white" />
+          {line}
+        </mask>
+        <g mask={`url(#${id})`}>{previous}</g>
+      </g>,
+    )
+  })
+  return ink
+}
+
 const PERFORMANCE_TOOLBAR_HIDE_DELAY_MS = 3000
-const PEN_COLORS = ['#f8fafc', '#ef4444', '#22c55e', '#3b82f6', '#eab308']
+const PEN_COLORS = ['#f8fafc', '#ef4444', '#22c55e', '#3b82f6', '#eab308', '#000000']
 const HIGHLIGHTER_COLORS = ['#fde047', '#f97316', '#a3e635', '#38bdf8', '#f472b6']
 
 function App() {
@@ -53,16 +124,22 @@ function App() {
   const [performanceMode, setPerformanceMode] = useState(false)
   const [performanceToolbarVisible, setPerformanceToolbarVisible] = useState(true)
   const [annotationTool, setAnnotationTool] = useState<AnnotationTool>('none')
+  const [textPosition, setTextPosition] = useState<TextPosition | null>(null)
+  const [font, setFont] = useState('sans-serif')
+  const [fontSize, setFontSize] = useState(20)
+  const [textColor, setTextColor] = useState('#000000')
   const [penColor, setPenColor] = useState(PEN_COLORS[0])
   const [highlighterColor, setHighlighterColor] = useState(HIGHLIGHTER_COLORS[0])
   const [penWidth, setPenWidth] = useState(3)
   const [highlighterWidth, setHighlighterWidth] = useState(14)
-  const [annotationsByPage, setAnnotationsByPage] = useState<Record<string, AnnotationStroke[]>>({})
+  const [histories, setHistories] = useState<Record<string, History>>({})
+  const [eraserWidth, setEraserWidth] = useState(20)
+  const editing = annotationTool !== 'none'
   const [surfaceSize, setSurfaceSize] = useState({ width: 0, height: 0 })
   const fileInputRef = useRef<HTMLInputElement | null>(null)
   const readerSurfaceRef = useRef<HTMLElement | null>(null)
   const performanceToolbarTimeoutRef = useRef<number | null>(null)
-  const activeStrokeRef = useRef<{ key: string; stroke: AnnotationStroke } | null>(null)
+  const activeStrokeRef = useRef<{ key: string; pointerId: number; stroke: AnnotationStroke } | null>(null)
 
   useEffect(() => {
     const surface = readerSurfaceRef.current
@@ -103,6 +180,15 @@ function App() {
     () => documents.find((doc) => doc.id === activeDocumentId) ?? null,
     [documents, activeDocumentId],
   )
+
+  const history = activeDocument && histories[activeDocument.id]
+  const width = annotationTool === 'eraser' ? eraserWidth : annotationTool === 'pen' ? penWidth : highlighterWidth
+  const setWidth = annotationTool === 'eraser' ? setEraserWidth : annotationTool === 'pen' ? setPenWidth : setHighlighterWidth
+
+  const moveHistory = (delta: number) => {
+    if (!activeDocument || !history || activeStrokeRef.current) return
+    setHistories({ ...histories, [activeDocument.id]: { ...history, cursor: history.cursor + delta } })
+  }
 
   const totalPages = activeDocument?.pages ?? 0
   const pageStep = twoPageMode ? 2 : 1
@@ -169,6 +255,9 @@ function App() {
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
+      if (event.target instanceof HTMLTextAreaElement || event.target instanceof HTMLSelectElement ||
+          event.target instanceof HTMLInputElement ||
+          (event.target instanceof HTMLButtonElement && [' ', 'Enter'].includes(event.key))) return
       if (event.key === 'ArrowLeft' || event.key === 'PageUp') {
         event.preventDefault()
         goToPreviousPage()
@@ -248,19 +337,15 @@ function App() {
       return next
     })
 
-    setAnnotationsByPage((current) => {
-      const next: Record<string, AnnotationStroke[]> = {}
-      Object.entries(current).forEach(([key, value]) => {
-        if (!key.startsWith(`${id}:`)) {
-          next[key] = value
-        }
-      })
+    setHistories((current) => {
+      const next = { ...current }
+      delete next[id]
       return next
     })
   }
 
   const handlePerformanceRevealClick = (event: React.MouseEvent<HTMLDivElement>) => {
-    if (!performanceMode || performanceToolbarVisible) {
+    if (editing || !performanceMode || performanceToolbarVisible) {
       return
     }
 
@@ -279,8 +364,17 @@ function App() {
 
   const getAnnotationKey = useCallback((documentId: string, page: number) => `${documentId}:${page}`, [])
 
+  const addAnnotation = (key: string, stroke: Annotation) => {
+    setHistories((current) => {
+      const prior = current[key]
+      const strokes = prior ? prior.strokes.slice(0, prior.cursor) : []
+      strokes.push(stroke)
+      return { ...current, [key]: { strokes, cursor: strokes.length } }
+    })
+  }
+
   const startStroke = (event: React.PointerEvent<HTMLDivElement>, page: number) => {
-    if (!activeDocument || annotationTool === 'none') {
+    if (!activeDocument || !editing || activeStrokeRef.current || event.button !== 0) {
       return
     }
 
@@ -294,26 +388,35 @@ function App() {
 
     const x = Math.max(0, Math.min(1, (event.clientX - rect.left) / rect.width))
     const y = Math.max(0, Math.min(1, (event.clientY - rect.top) / rect.height))
-    const key = getAnnotationKey(activeDocument.id, page)
+    const key = activeDocument.id
+    if (annotationTool === 'text') {
+      if (textPosition) {
+        readerSurfaceRef.current?.querySelector('textarea')?.blur()
+        return
+      }
+      setTextPosition({
+        documentId: key, page, pageWidth: rect.width, pageHeight: rect.height,
+        x: Math.min(x, Math.max(0, 1 - 96 / rect.width)),
+        y: Math.min(y, Math.max(0, 1 - fontSize * 1.25 / rect.height)),
+      })
+      return
+    }
     const stroke: AnnotationStroke = {
+      page,
       tool: annotationTool,
-      color: annotationTool === 'pen' ? penColor : highlighterColor,
-      width: (annotationTool === 'pen' ? penWidth : highlighterWidth) / rect.width,
-      points: [{ x, y }],
+      color: annotationTool === 'eraser' ? 'black' : annotationTool === 'pen' ? penColor : highlighterColor,
+      width: width / rect.width,
+      points: [{ x, y }, { x, y }],
     }
 
-    activeStrokeRef.current = { key, stroke }
+    activeStrokeRef.current = { key, pointerId: event.pointerId, stroke }
     event.currentTarget.setPointerCapture(event.pointerId)
-
-    setAnnotationsByPage((current) => ({
-      ...current,
-      [key]: [...(current[key] ?? []), stroke],
-    }))
+    addAnnotation(key, stroke)
   }
 
   const continueStroke = (event: React.PointerEvent<HTMLDivElement>) => {
     const activeStroke = activeStrokeRef.current
-    if (!activeStroke) {
+    if (activeStroke?.pointerId !== event.pointerId) {
       return
     }
 
@@ -332,28 +435,20 @@ function App() {
       return
     }
 
-    activeStroke.stroke.points.push({ x, y })
-
-    setAnnotationsByPage((current) => {
-      const pageStrokes = current[activeStroke.key]
-      if (!pageStrokes || pageStrokes.length === 0) {
-        return current
-      }
-
-      const nextStrokes = [...pageStrokes]
-      nextStrokes[nextStrokes.length - 1] = {
-        ...activeStroke.stroke,
-        points: [...activeStroke.stroke.points],
-      }
-      return {
-        ...current,
-        [activeStroke.key]: nextStrokes,
-      }
+    const { key, stroke } = activeStroke
+    const updated = { ...stroke, points: [...stroke.points, { x, y }] }
+    activeStroke.stroke = updated
+    setHistories((current) => {
+      const prior = current[key]
+      if (!prior) return current
+      const strokes = [...prior.strokes]
+      strokes[prior.cursor - 1] = updated
+      return { ...current, [key]: { ...prior, strokes } }
     })
   }
 
   const endStroke = (event: React.PointerEvent<HTMLDivElement>) => {
-    if (!activeStrokeRef.current) {
+    if (activeStrokeRef.current?.pointerId !== event.pointerId) {
       return
     }
     event.stopPropagation()
@@ -366,7 +461,7 @@ function App() {
     }
 
     const key = getAnnotationKey(activeDocument.id, page)
-    const strokes = annotationsByPage[key] ?? []
+    const strokes = history?.strokes.slice(0, history.cursor).filter((stroke) => stroke.page === page) ?? []
 
     return (
       <div className="annotated-page" key={key}>
@@ -378,26 +473,52 @@ function App() {
           renderAnnotationLayer={false}
         />
         <div
-          className={`annotation-layer ${annotationTool === 'none' ? '' : 'drawing'}`}
+          className={`annotation-layer ${annotationTool === 'none' ? '' : annotationTool === 'text' ? 'typing' : 'drawing'}`}
           onPointerDown={(event) => startStroke(event, page)}
           onPointerMove={continueStroke}
           onPointerUp={endStroke}
           onPointerCancel={endStroke}
+          onLostPointerCapture={endStroke}
         >
           <svg viewBox="0 0 1 1" preserveAspectRatio="none" aria-hidden>
-            {strokes.map((stroke, index) => (
-              <polyline
-                key={`${key}-${index}`}
-                points={stroke.points.map((point) => `${point.x},${point.y}`).join(' ')}
-                fill="none"
-                stroke={stroke.color}
-                strokeLinecap="round"
-                strokeLinejoin="round"
-                strokeOpacity={stroke.tool === 'highlighter' ? 0.4 : 1}
-                strokeWidth={stroke.width}
-              />
-            ))}
+            {renderInk(key, strokes)}
           </svg>
+          {textPosition?.documentId === activeDocument.id && textPosition.page === page && (
+            <textarea
+              autoFocus
+              aria-label="Annotation text"
+              className="annotation-text text-entry"
+              rows={1}
+              style={{
+                left: `${textPosition.x * 100}%`, top: `${textPosition.y * 100}%`,
+                width: `${(1 - textPosition.x) * 100}%`,
+                fontFamily: font, fontSize, color: textColor,
+                backgroundColor: textColor === '#f8fafc' ? '#1e293b' : '#ffffffdf',
+              }}
+              onPointerDown={(event) => event.stopPropagation()}
+              onInput={({ currentTarget }) => {
+                currentTarget.style.height = 'auto'
+                currentTarget.style.height = `${currentTarget.scrollHeight}px`
+              }}
+              onKeyDown={(event) => {
+                event.stopPropagation()
+                if (event.nativeEvent.isComposing) return
+                if (event.key === 'Escape') event.currentTarget.value = ''
+                else if (event.key !== 'Enter' || event.shiftKey) return
+                event.preventDefault()
+                event.currentTarget.blur()
+              }}
+              onBlur={({ currentTarget }) => {
+                const value = currentTarget.value
+                if (value.trim()) {
+                  addAnnotation(activeDocument.id, {
+                    ...textPosition, tool: 'text', value, font, size: fontSize, color: textColor,
+                  })
+                }
+                setTextPosition(null)
+              }}
+            />
+          )}
         </div>
       </div>
     )
@@ -405,7 +526,7 @@ function App() {
 
   return (
     <div
-      className={`reader-root ${performanceMode ? 'mode-performance' : ''} ${performanceMode && !performanceToolbarVisible ? 'toolbar-hidden' : ''}`}
+      className={`reader-root ${performanceMode ? 'mode-performance' : ''} ${performanceMode && !editing && !performanceToolbarVisible ? 'toolbar-hidden' : ''}`}
       onClick={handlePerformanceRevealClick}
     >
       {!performanceMode && (
@@ -478,66 +599,83 @@ function App() {
       )}
 
       <main className="reader-pane">
-        <header className="reader-toolbar">
-          <div className="toolbar-title">
-            <h2>{activeDocument ? activeDocument.name : 'No Document Selected'}</h2>
-            <p>{pageStatusText}</p>
-          </div>
+        {!editing ? (
+          <header className="reader-toolbar">
+            <div className="toolbar-title">
+              <h2>{activeDocument ? activeDocument.name : 'No Document Selected'}</h2>
+              <p>{pageStatusText}</p>
+            </div>
 
-          <div className="toolbar-controls">
-            <button
-              type="button"
-              className="icon-button"
-              onClick={goToPreviousPage}
-              disabled={pageNumber <= 1 || !activeDocument}
-              aria-label="Previous page"
-            >
-              <ChevronLeft size={16} />
-            </button>
-            <button
-              type="button"
-              className="icon-button"
-              onClick={goToNextPage}
-              disabled={!activeDocument || (Boolean(totalPages) && pageNumber >= totalPages)}
-              aria-label="Next page"
-            >
-              <ChevronRight size={16} />
-            </button>
-            <button
-              type="button"
-              className={`icon-button ${twoPageMode ? 'active' : ''}`}
-              onClick={() => setTwoPageMode((current) => !current)}
-              disabled={!activeDocument}
-              aria-label={twoPageMode ? 'Switch to single-page view' : 'Switch to two-page view'}
-              title={twoPageMode ? 'Single-page view' : 'Two-page view'}
-            >
-              <BookOpen size={16} />
-            </button>
-            <button
-              type="button"
-              className="secondary-button"
-              onClick={() => setPerformanceMode((current) => !current)}
-              disabled={!activeDocument}
-            >
-              {performanceMode ? <Minimize2 size={16} /> : <Maximize2 size={16} />}
-              <span>{performanceMode ? 'Exit Perform' : 'Perform'}</span>
-            </button>
-            {performanceMode && performanceToolbarVisible && (
+            <div className="toolbar-controls">
               <button
                 type="button"
                 className="icon-button"
-                onClick={hidePerformanceToolbarNow}
-                aria-label="Hide toolbar"
-                title="Hide toolbar"
+                onClick={goToPreviousPage}
+                disabled={pageNumber <= 1 || !activeDocument}
+                aria-label="Previous page"
               >
-                <EyeOff size={16} />
+                <ChevronLeft size={16} />
               </button>
-            )}
-            <div className="annotation-controls">
+              <button
+                type="button"
+                className="icon-button"
+                onClick={goToNextPage}
+                disabled={!activeDocument || (Boolean(totalPages) && pageNumber >= totalPages)}
+                aria-label="Next page"
+              >
+                <ChevronRight size={16} />
+              </button>
+              <button
+                type="button"
+                className={`icon-button ${twoPageMode ? 'active' : ''}`}
+                onClick={() => setTwoPageMode((current) => !current)}
+                disabled={!activeDocument}
+                aria-label={twoPageMode ? 'Switch to single-page view' : 'Switch to two-page view'}
+                title={twoPageMode ? 'Single-page view' : 'Two-page view'}
+              >
+                <BookOpen size={16} />
+              </button>
+              <button
+                type="button"
+                className="secondary-button"
+                onClick={() => setPerformanceMode((current) => !current)}
+                disabled={!activeDocument}
+              >
+                {performanceMode ? <Minimize2 size={16} /> : <Maximize2 size={16} />}
+                <span>{performanceMode ? 'Exit Perform' : 'Perform'}</span>
+              </button>
+              {performanceMode && performanceToolbarVisible && (
+                <button
+                  type="button"
+                  className="icon-button"
+                  onClick={hidePerformanceToolbarNow}
+                  aria-label="Hide toolbar"
+                  title="Hide toolbar"
+                >
+                  <EyeOff size={16} />
+                </button>
+              )}
+              <button className="icon-button" disabled={!activeDocument} title="Annotate" aria-label="Annotate"
+                onClick={() => { clearPerformanceToolbarTimeout(); setAnnotationTool('pen') }}>
+                <PenLine size={18} />
+              </button>
+            </div>
+          </header>
+        ) : (
+          <header className="reader-toolbar annotation-controls" aria-label="Annotations">
+            <div className="toolbar-controls">
+              <button className="icon-button" title="Undo" aria-label="Undo"
+                disabled={!history?.cursor} onClick={() => moveHistory(-1)}>
+                <Undo2 size={18} />
+              </button>
+              <button className="icon-button" title="Redo" aria-label="Redo"
+                disabled={!history || history.cursor === history.strokes.length} onClick={() => moveHistory(1)}>
+                <Redo2 size={18} />
+              </button>
               <button
                 type="button"
                 className={`icon-button ${annotationTool === 'pen' ? 'active' : ''}`}
-                onClick={() => setAnnotationTool((current) => current === 'pen' ? 'none' : 'pen')}
+                onClick={() => setAnnotationTool('pen')}
                 disabled={!activeDocument}
                 aria-label="Pen tool"
                 title="Pen tool"
@@ -547,16 +685,39 @@ function App() {
               <button
                 type="button"
                 className={`icon-button ${annotationTool === 'highlighter' ? 'active' : ''}`}
-                onClick={() => setAnnotationTool((current) => current === 'highlighter' ? 'none' : 'highlighter')}
+                onClick={() => setAnnotationTool('highlighter')}
                 disabled={!activeDocument}
                 aria-label="Highlighter tool"
                 title="Highlighter tool"
               >
                 <Highlighter size={16} />
               </button>
-              <div className="annotation-palette">
+              <button className={`icon-button ${annotationTool === 'eraser' ? 'active' : ''}`}
+                title="Eraser" aria-label="Eraser" onClick={() => setAnnotationTool('eraser')}>
+                <Eraser size={18} />
+              </button>
+              <button className={`icon-button ${annotationTool === 'text' ? 'active' : ''}`}
+                title="Text" aria-label="Text" aria-pressed={annotationTool === 'text'}
+                onClick={() => setAnnotationTool('text')}>
+                <Type size={18} />
+              </button>
+              {annotationTool === 'text' && (
+                <>
+                  <select aria-label="Font" value={font} onChange={(event) => setFont(event.target.value)}>
+                    <option value="sans-serif">Sans serif</option>
+                    <option value="serif">Serif</option>
+                    <option value="monospace">Monospace</option>
+                  </select>
+                  <select aria-label="Font size" value={fontSize} onChange={(event) => setFontSize(Number(event.target.value))}>
+                    {[12, 14, 16, 18, 20, 24, 28, 32, 40, 48, 64].map((size) => (
+                      <option key={size} value={size}>{size} px</option>
+                    ))}
+                  </select>
+                </>
+              )}
+              {annotationTool !== 'eraser' && <div className="annotation-palette">
                 {(annotationTool === 'highlighter' ? HIGHLIGHTER_COLORS : PEN_COLORS).map((color) => {
-                  const selectedColor = annotationTool === 'highlighter' ? highlighterColor : penColor
+                  const selectedColor = annotationTool === 'text' ? textColor : annotationTool === 'highlighter' ? highlighterColor : penColor
                   return (
                     <button
                       key={color}
@@ -566,39 +727,35 @@ function App() {
                       onClick={() => {
                         if (annotationTool === 'highlighter') {
                           setHighlighterColor(color)
+                        } else if (annotationTool === 'text') {
+                          setTextColor(color)
                         } else {
                           setPenColor(color)
                         }
                       }}
                       disabled={!activeDocument}
-                      aria-label={`Select ${annotationTool === 'highlighter' ? 'highlighter' : 'pen'} color`}
+                      aria-label={`Select ${annotationTool} color ${color === '#000000' ? 'black' : color}`}
                     />
                   )
                 })}
-              </div>
-              <label className="width-control">
-                <span>{annotationTool === 'highlighter' ? 'H' : 'P'}</span>
-                <input
-                  type="range"
-                  min={annotationTool === 'highlighter' ? 8 : 1}
-                  max={annotationTool === 'highlighter' ? 30 : 10}
-                  step={1}
-                  value={annotationTool === 'highlighter' ? highlighterWidth : penWidth}
-                  onChange={(event) => {
-                    const value = Number(event.target.value)
-                    if (annotationTool === 'highlighter') {
-                      setHighlighterWidth(value)
-                    } else {
-                      setPenWidth(value)
-                    }
-                  }}
-                  disabled={!activeDocument}
-                  aria-label={annotationTool === 'highlighter' ? 'Highlighter width' : 'Pen width'}
-                />
-              </label>
+              </div>}
+              {annotationTool !== 'text' && <label className="width-control">
+                Width
+                <input type="range" min={annotationTool === 'pen' ? 1 : 8}
+                  max={annotationTool === 'eraser' ? 60 : annotationTool === 'pen' ? 10 : 30}
+                  value={width} onChange={(event) => setWidth(Number(event.target.value))} />
+              </label>}
+              <button className="icon-button" title="Close annotations" aria-label="Close annotations"
+                onClick={(event) => {
+                  event.stopPropagation()
+                  setAnnotationTool('none')
+                  if (performanceMode) hidePerformanceToolbarNow()
+                }}>
+                <X size={18} />
+              </button>
             </div>
-          </div>
-        </header>
+          </header>
+        )}
 
         <section ref={readerSurfaceRef} className="reader-surface">
           {!activeDocument ? (

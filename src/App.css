@@ -295,6 +295,7 @@
 
 .annotation-layer.drawing {
   pointer-events: auto;
+  touch-action: none;
   cursor: crosshair;
 }
 
@@ -312,12 +313,13 @@
   gap: 1rem;
 }
 
+.annotation-controls,
+.annotation-controls .toolbar-controls {
+  justify-content: center;
+}
+
 .annotation-controls {
-  display: inline-flex;
-  align-items: center;
-  gap: 0.35rem;
-  padding-left: 0.35rem;
-  border-left: 1px solid #334155;
+  flex-shrink: 0;
 }
 
 .annotation-palette {
@@ -392,4 +394,35 @@
   .library-pane {
     display: none;
   }
+}
+
+.annotation-controls select {
+  height: 2.5rem;
+  padding: 0 0.4rem;
+  border: 1px solid #475569;
+  border-radius: 8px;
+  background: #111827;
+  color: #f8fafc;
+  font-size: 0.875rem;
+}
+
+.annotation-layer.typing {
+  pointer-events: auto;
+  cursor: text;
+}
+
+.text-entry {
+  position: absolute;
+  border: 0;
+  padding: 0;
+  resize: none;
+  outline: 2px solid #3b82f6;
+  line-height: 1.25;
+}
+
+.annotation-text {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  line-height: 1.25;
+  text-align: left;
 }
